@@ -30,31 +30,37 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android SDK packages
+      - name: Accept Android SDK Licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Install Android SDK Packages
         run: |
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Find Project ZIP
-        id: files
+      - name: Check Uploaded Files
         shell: bash
         run: |
           ZIP_FILE="python315_android_ide_full.zip"
+
           PY_FILE=$(find . -maxdepth 1 -type f \
             -name 'python-3.15.3-aarch64-linux-android*.tar.gz' \
             -print -quit)
 
           if [ ! -f "$ZIP_FILE" ]; then
-            echo "Project ZIP not found: $ZIP_FILE"
+            echo "ERROR: Project ZIP not found"
             exit 1
           fi
 
           if [ -z "$PY_FILE" ]; then
-            echo "Python 3.15.3 archive not found"
+            echo "ERROR: Python archive not found"
             exit 1
           fi
 
@@ -64,20 +70,23 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/project"
+
           unzip -q python315_android_ide_full.zip \
             -d "$RUNNER_TEMP/project"
 
           SETTINGS=$(find "$RUNNER_TEMP/project" \
-            -type f \( -name settings.gradle \
-            -o -name settings.gradle.kts \) \
-            -print -quit)
+            -type f \( \
+              -name settings.gradle \
+              -o -name settings.gradle.kts \
+            \) -print -quit)
 
           if [ -z "$SETTINGS" ]; then
-            echo "Gradle settings file not found in ZIP"
+            echo "ERROR: Gradle settings file not found"
             exit 1
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS")
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Extract Python Runtime
@@ -91,16 +100,17 @@ jobs:
           PREFIX="$RUNNER_TEMP/python-runtime/prefix"
 
           if [ ! -d "$PREFIX/lib" ]; then
-            echo "Python prefix/lib not found"
+            echo "ERROR: Python prefix/lib not found"
             exit 1
           fi
 
-          mkdir -p "$PROJECT_DIR/app/src/main/assets/python-runtime"
+          mkdir -p \
+            "$PROJECT_DIR/app/src/main/assets/python-runtime"
 
           cp -a "$PREFIX/." \
             "$PROJECT_DIR/app/src/main/assets/python-runtime/"
 
-          echo "Python runtime files copied into Android assets"
+          echo "Python runtime extracted successfully"
 
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
@@ -114,3 +124,4 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
+
