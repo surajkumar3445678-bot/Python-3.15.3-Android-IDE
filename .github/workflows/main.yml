@@ -1,9 +1,11 @@
-name: Build Android APK
+
+name: Build Python 3.15.3 Android APK
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
 
 jobs:
   build:
@@ -13,16 +15,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract Android project
-        run: |
-          mkdir project
-          unzip -q python315_android_ide_starter.zip -d project
-
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Extract Android project
+        run: |
+          mkdir -p project
+          unzip -q python315_android_ide_starter.zip -d project
+
+          ROOT=$(find project -name settings.gradle.kts -printf '%h\n' | head -1)
+
+          if [ -z "$ROOT" ]; then
+            echo "Android project not found"
+            exit 1
+          fi
+
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Extract Python 3.15.3
+        run: |
+          mkdir -p python-package
+
+          PYTHON_TAR=$(find . -maxdepth 1 -name 'python-3.15.3-aarch64-linux-android*.tar.gz' | head -1)
+
+          if [ -z "$PYTHON_TAR" ]; then
+            echo "Python archive not found"
+            exit 1
+          fi
+
+          tar -xzf "$PYTHON_TAR" -C python-package
+
+          PREFIX="python-package/prefix"
+
+          test -f "$PREFIX/lib/libpython3.15.so"
+          test -d "$PREFIX/lib/python3.15"
+
+          mkdir -p "$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$PROJECT_ROOT/app/src/main/assets"
+
+          cp "$PREFIX"/lib/*.so \
+            "$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a/"
+
+          cp -a "$PREFIX/lib/python3.15" \
+            "$PROJECT_ROOT/app/src/main/assets/"
+
+          echo "Python 3.15.3 ARM64 files copied"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -30,11 +70,13 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Build APK
-        working-directory: project
-        run: gradle assembleDebug
+        run: |
+          cd "$PROJECT_ROOT"
+          gradle assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Android-APK
-          path: project/app/build/outputs/apk/debug/*.apk
+          name: Python-3.15.3-Android-APK
+          path: project/**/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
