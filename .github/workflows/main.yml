@@ -1,18 +1,24 @@
-
-name: Build Python 3.15.3 Android APK
+name: Build Python 3.15.3 Android IDE
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
+    paths:
+      - '*.zip'
+      - '*.tar.gz'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -21,62 +27,90 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract Android project
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
         run: |
-          mkdir -p project
-          unzip -q python315_android_ide_starter.zip -d project
-
-          ROOT=$(find project -name settings.gradle.kts -printf '%h\n' | head -1)
-
-          if [ -z "$ROOT" ]; then
-            echo "Android project not found"
-            exit 1
-          fi
-
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
-
-      - name: Extract Python 3.15.3
-        run: |
-          mkdir -p python-package
-
-          PYTHON_TAR=$(find . -maxdepth 1 -name 'python-3.15.3-aarch64-linux-android*.tar.gz' | head -1)
-
-          if [ -z "$PYTHON_TAR" ]; then
-            echo "Python archive not found"
-            exit 1
-          fi
-
-          tar -xzf "$PYTHON_TAR" -C python-package
-
-          PREFIX="python-package/prefix"
-
-          test -f "$PREFIX/lib/libpython3.15.so"
-          test -d "$PREFIX/lib/python3.15"
-
-          mkdir -p "$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a"
-          mkdir -p "$PROJECT_ROOT/app/src/main/assets"
-
-          cp "$PREFIX"/lib/*.so \
-            "$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a/"
-
-          cp -a "$PREFIX/lib/python3.15" \
-            "$PROJECT_ROOT/app/src/main/assets/"
-
-          echo "Python 3.15.3 ARM64 files copied"
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Build APK
+      - name: Find Project ZIP
+        id: files
+        shell: bash
         run: |
-          cd "$PROJECT_ROOT"
-          gradle assembleDebug
+          ZIP_FILE="python315_android_ide_full.zip"
+          PY_FILE=$(find . -maxdepth 1 -type f \
+            -name 'python-3.15.3-aarch64-linux-android*.tar.gz' \
+            -print -quit)
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Project ZIP not found: $ZIP_FILE"
+            exit 1
+          fi
+
+          if [ -z "$PY_FILE" ]; then
+            echo "Python 3.15.3 archive not found"
+            exit 1
+          fi
+
+          echo "PY_FILE=$PY_FILE" >> "$GITHUB_ENV"
+
+      - name: Extract Android Project
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/project"
+          unzip -q python315_android_ide_full.zip \
+            -d "$RUNNER_TEMP/project"
+
+          SETTINGS=$(find "$RUNNER_TEMP/project" \
+            -type f \( -name settings.gradle \
+            -o -name settings.gradle.kts \) \
+            -print -quit)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "Gradle settings file not found in ZIP"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Extract Python Runtime
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/python-runtime"
+
+          tar -xzf "$PY_FILE" \
+            -C "$RUNNER_TEMP/python-runtime"
+
+          PREFIX="$RUNNER_TEMP/python-runtime/prefix"
+
+          if [ ! -d "$PREFIX/lib" ]; then
+            echo "Python prefix/lib not found"
+            exit 1
+          fi
+
+          mkdir -p "$PROJECT_DIR/app/src/main/assets/python-runtime"
+
+          cp -a "$PREFIX/." \
+            "$PROJECT_DIR/app/src/main/assets/python-runtime/"
+
+          echo "Python runtime files copied into Android assets"
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          gradle assembleDebug --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Python-3.15.3-Android-APK
-          path: project/**/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 7
