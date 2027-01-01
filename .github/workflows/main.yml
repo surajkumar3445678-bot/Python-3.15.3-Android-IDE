@@ -33,7 +33,7 @@ jobs:
         with:
           packages: ''
 
-      - name: Install Android SDK
+      - name: Install Android SDK Packages
         run: |
           sdkmanager --install \
             "platform-tools" \
@@ -45,7 +45,7 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Check Project Files
+      - name: Check Uploaded Files
         shell: bash
         run: |
           ZIP_FILE="python315_android_ide_full.zip"
@@ -54,15 +54,15 @@ jobs:
             -name 'python-3.15.3-aarch64-linux-android*.tar.gz' \
             -print -quit)
 
-          test -f "$ZIP_FILE" || {
+          if [ ! -f "$ZIP_FILE" ]; then
             echo "ERROR: Project ZIP missing"
             exit 1
-          }
+          fi
 
-          test -n "$PY_FILE" || {
+          if [ -z "$PY_FILE" ]; then
             echo "ERROR: Python archive missing"
             exit 1
-          }
+          fi
 
           echo "PY_FILE=$PY_FILE" >> "$GITHUB_ENV"
 
@@ -80,15 +80,15 @@ jobs:
               -o -name settings.gradle.kts \
             \) -print -quit)
 
-          test -n "$SETTINGS" || {
-            echo "ERROR: Gradle settings missing"
+          if [ -z "$SETTINGS" ]; then
+            echo "ERROR: Gradle settings file missing"
             exit 1
-          }
+          fi
 
           PROJECT_DIR=$(dirname "$SETTINGS")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Extract Python Runtime
+      - name: Extract Python Runtime and Headers
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/python-runtime"
@@ -98,17 +98,17 @@ jobs:
 
           PREFIX="$RUNNER_TEMP/python-runtime/prefix"
 
-          test -d "$PREFIX/lib" || {
+          if [ ! -d "$PREFIX/lib" ]; then
             echo "ERROR: Python lib directory missing"
             exit 1
-          }
+          fi
 
           # Copy Python runtime assets
           ASSET_DIR="$PROJECT_DIR/app/src/main/assets/python-runtime"
           mkdir -p "$ASSET_DIR"
           cp -a "$PREFIX/." "$ASSET_DIR/"
 
-          # Copy native shared libraries for CMake
+          # Copy native shared libraries
           JNI_DIR="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
           mkdir -p "$JNI_DIR"
 
@@ -116,26 +116,50 @@ jobs:
             -type f -name '*.so*' \
             -exec cp -L -t "$JNI_DIR" {} +
 
-          # Confirm required Python library exists
-          test -f "$JNI_DIR/libpython3.15.so" || {
-            echo "ERROR: libpython3.15.so was not copied"
-            echo "Available shared libraries:"
+          if [ ! -f "$JNI_DIR/libpython3.15.so" ]; then
+            echo "ERROR: libpython3.15.so missing"
             ls -la "$PREFIX/lib"
             exit 1
-          }
+          fi
 
-          echo "Python native libraries installed:"
-          ls -lh "$JNI_DIR"
+          # Locate Python.h in the extracted archive
+          HEADER_SOURCE="$PREFIX/include/python3.15"
 
-      - name: Fix JVM Targets
+          if [ ! -f "$HEADER_SOURCE/Python.h" ]; then
+            HEADER_SOURCE=$(find "$PREFIX/include" \
+              -type f -name Python.h -printf '%h\n' \
+              -quit)
+          fi
+
+          if [ -z "$HEADER_SOURCE" ] || [ ! -f "$HEADER_SOURCE/Python.h" ]; then
+            echo "ERROR: Python.h not found in archive"
+            find "$PREFIX/include" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          # Install headers at the path expected by CMake
+          HEADER_DEST="$PROJECT_DIR/app/src/main/cpp/python/include/python3.15"
+          mkdir -p "$HEADER_DEST"
+          cp -a "$HEADER_SOURCE/." "$HEADER_DEST/"
+
+          if [ ! -f "$HEADER_DEST/Python.h" ]; then
+            echo "ERROR: Python.h copy failed"
+            exit 1
+          fi
+
+          echo "Python runtime and headers installed."
+          ls -lh "$JNI_DIR/libpython3.15.so"
+          ls -lh "$HEADER_DEST/Python.h"
+
+      - name: Fix Java and Kotlin JVM Targets
         shell: bash
         run: |
           FILE="$PROJECT_DIR/app/build.gradle.kts"
 
-          test -f "$FILE" || {
-            echo "ERROR: build.gradle.kts missing"
+          if [ ! -f "$FILE" ]; then
+            echo "ERROR: app/build.gradle.kts missing"
             exit 1
-          }
+          fi
 
           python3 - "$FILE" <<'PY'
           import re
@@ -170,12 +194,14 @@ jobs:
           before = content[:start]
           after = content[end + 1:]
 
+          # Remove misplaced Kotlin options outside android block
           after = re.sub(
               r'(?m)^\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*["\']17["\']\s*\}\s*',
               '',
               after
           )
 
+          # Java 17
           if re.search(r'\bcompileOptions\s*\{', block):
               block = re.sub(
                   r'compileOptions\s*\{.*?\}',
@@ -193,6 +219,7 @@ jobs:
               }
           }'''
 
+          # Kotlin 17
           if re.search(r'\bkotlinOptions\s*\{', block):
               block = re.sub(
                   r'kotlinOptions\s*\{.*?\}',
@@ -213,21 +240,26 @@ jobs:
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
 
-          print("JVM targets configured.")
+          print("Java and Kotlin JVM targets set to 17.")
           PY
 
-      - name: Verify Native Python Library
+      - name: Verify Native Files
         shell: bash
         run: |
-          LIB="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libpython3.15.so"
+          JNI_DIR="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+          HEADER="$PROJECT_DIR/app/src/main/cpp/python/include/python3.15/Python.h"
 
-          test -f "$LIB" || {
-            echo "Python native library missing"
+          test -f "$JNI_DIR/libpython3.15.so" || {
+            echo "Missing libpython3.15.so"
             exit 1
           }
 
-          echo "Native Python library found."
-          file "$LIB"
+          test -f "$HEADER" || {
+            echo "Missing Python.h"
+            exit 1
+          }
+
+          echo "Native Python files verified."
 
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
