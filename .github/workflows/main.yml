@@ -1,3 +1,4 @@
+
 name: Build Python 3.15.3 Android IDE
 
 on:
@@ -54,12 +55,12 @@ jobs:
             -print -quit)
 
           test -f "$ZIP_FILE" || {
-            echo "ERROR: Project ZIP not found"
+            echo "ERROR: Project ZIP missing"
             exit 1
           }
 
           test -n "$PY_FILE" || {
-            echo "ERROR: Python runtime archive not found"
+            echo "ERROR: Python archive missing"
             exit 1
           }
 
@@ -80,14 +81,14 @@ jobs:
             \) -print -quit)
 
           test -n "$SETTINGS" || {
-            echo "ERROR: Gradle settings file missing"
+            echo "ERROR: Gradle settings missing"
             exit 1
           }
 
           PROJECT_DIR=$(dirname "$SETTINGS")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Install Python Runtime Assets
+      - name: Extract Python Runtime
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/python-runtime"
@@ -98,15 +99,33 @@ jobs:
           PREFIX="$RUNNER_TEMP/python-runtime/prefix"
 
           test -d "$PREFIX/lib" || {
-            echo "ERROR: Python prefix/lib missing"
+            echo "ERROR: Python lib directory missing"
             exit 1
           }
 
-          mkdir -p \
-            "$PROJECT_DIR/app/src/main/assets/python-runtime"
+          # Copy Python runtime assets
+          ASSET_DIR="$PROJECT_DIR/app/src/main/assets/python-runtime"
+          mkdir -p "$ASSET_DIR"
+          cp -a "$PREFIX/." "$ASSET_DIR/"
 
-          cp -a "$PREFIX/." \
-            "$PROJECT_DIR/app/src/main/assets/python-runtime/"
+          # Copy native shared libraries for CMake
+          JNI_DIR="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$JNI_DIR"
+
+          find "$PREFIX/lib" -maxdepth 1 \
+            -type f -name '*.so*' \
+            -exec cp -L -t "$JNI_DIR" {} +
+
+          # Confirm required Python library exists
+          test -f "$JNI_DIR/libpython3.15.so" || {
+            echo "ERROR: libpython3.15.so was not copied"
+            echo "Available shared libraries:"
+            ls -la "$PREFIX/lib"
+            exit 1
+          }
+
+          echo "Python native libraries installed:"
+          ls -lh "$JNI_DIR"
 
       - name: Fix JVM Targets
         shell: bash
@@ -114,7 +133,7 @@ jobs:
           FILE="$PROJECT_DIR/app/build.gradle.kts"
 
           test -f "$FILE" || {
-            echo "ERROR: app/build.gradle.kts missing"
+            echo "ERROR: build.gradle.kts missing"
             exit 1
           }
 
@@ -127,10 +146,9 @@ jobs:
           with open(path, encoding="utf-8") as f:
               content = f.read()
 
-          # Find android block and its matching closing brace.
           match = re.search(r'\bandroid\s*\{', content)
           if not match:
-              raise SystemExit("ERROR: android block not found")
+              raise SystemExit("android block not found")
 
           start = content.find("{", match.start())
           depth = 0
@@ -146,11 +164,9 @@ jobs:
                       break
 
           if end is None:
-              raise SystemExit("ERROR: android block is incomplete")
+              raise SystemExit("Incomplete android block")
 
           block = content[start:end + 1]
-
-          # Remove misplaced kotlinOptions block outside android.
           before = content[:start]
           after = content[end + 1:]
 
@@ -160,7 +176,6 @@ jobs:
               after
           )
 
-          # Replace or add Java compile options.
           if re.search(r'\bcompileOptions\s*\{', block):
               block = re.sub(
                   r'compileOptions\s*\{.*?\}',
@@ -168,9 +183,7 @@ jobs:
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
               }''',
-                  block,
-                  count=1,
-                  flags=re.S
+                  block, count=1, flags=re.S
               )
           else:
               block = block[:-1] + '''
@@ -180,16 +193,13 @@ jobs:
               }
           }'''
 
-          # Replace or add Kotlin JVM target inside android.
           if re.search(r'\bkotlinOptions\s*\{', block):
               block = re.sub(
                   r'kotlinOptions\s*\{.*?\}',
                   '''kotlinOptions {
                   jvmTarget = "17"
               }''',
-                  block,
-                  count=1,
-                  flags=re.S
+                  block, count=1, flags=re.S
               )
           else:
               block = block[:-1] + '''
@@ -203,15 +213,21 @@ jobs:
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
 
-          print("Java and Kotlin targets configured for JVM 17.")
+          print("JVM targets configured.")
           PY
 
-      - name: Verify Android Project
+      - name: Verify Native Python Library
         shell: bash
         run: |
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          echo "Project verification successful."
+          LIB="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libpython3.15.so"
+
+          test -f "$LIB" || {
+            echo "Python native library missing"
+            exit 1
+          }
+
+          echo "Native Python library found."
+          file "$LIB"
 
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
@@ -225,4 +241,3 @@ jobs:
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
-
