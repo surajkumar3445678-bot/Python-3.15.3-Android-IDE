@@ -19,59 +19,70 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Download repository files
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 2. Setup Java 17
       - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # 3. Setup Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
           packages: ''
 
-      - name: Install Android SDK Packages
+      # 4. Install Android SDK, NDK and CMake
+      - name: Install Android Build Tools
+        shell: bash
         run: |
+          set -euo pipefail
+
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
-            "build-tools;35.0.0"
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.22.1"
 
+      # 5. Setup Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Check Uploaded Files
+      # 6. Find uploaded project and Python archive
+      - name: Locate Project and Python Archive
         shell: bash
         run: |
-          ZIP_FILE="python315_android_ide_full.zip"
+          set -euo pipefail
 
-          PY_FILE=$(find . -maxdepth 1 -type f \
+          PROJECT_ZIP="python315_android_ide_full.zip"
+
+          PY_ARCHIVE=$(find . -maxdepth 1 \
+            -type f \
             -name 'python-3.15.3-aarch64-linux-android*.tar.gz' \
             -print -quit)
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP missing"
+          if [ ! -f "$PROJECT_ZIP" ]; then
+            echo "ERROR: Project ZIP not found"
             exit 1
           fi
 
-          if [ -z "$PY_FILE" ]; then
-            echo "ERROR: Python archive missing"
+          if [ -z "$PY_ARCHIVE" ]; then
+            echo "ERROR: Python ARM64 archive not found"
             exit 1
           fi
 
-          echo "PY_FILE=$PY_FILE" >> "$GITHUB_ENV"
+          echo "PY_ARCHIVE=$PY_ARCHIVE" >> "$GITHUB_ENV"
 
-      - name: Extract Android Project
-        shell: bash
-        run: |
           mkdir -p "$RUNNER_TEMP/project"
 
-          unzip -q python315_android_ide_full.zip \
+          unzip -q "$PROJECT_ZIP" \
             -d "$RUNNER_TEMP/project"
 
           SETTINGS=$(find "$RUNNER_TEMP/project" \
@@ -86,190 +97,197 @@ jobs:
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS")
+
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Extract Python Runtime and Headers
+          echo "Project directory: $PROJECT_DIR"
+          echo "Python archive: $PY_ARCHIVE"
+
+      # 7. Extract Python and create runtime ZIP
+      - name: Package Python Runtime
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/python-runtime"
+          set -euo pipefail
 
-          tar -xzf "$PY_FILE" \
-            -C "$RUNNER_TEMP/python-runtime"
+          EXTRACT_DIR="$RUNNER_TEMP/python-runtime"
 
-          PREFIX="$RUNNER_TEMP/python-runtime/prefix"
+          mkdir -p "$EXTRACT_DIR"
 
-          if [ ! -d "$PREFIX/lib" ]; then
-            echo "ERROR: Python lib directory missing"
+          tar -xzf "$PY_ARCHIVE" \
+            -C "$EXTRACT_DIR"
+
+          PREFIX=$(find "$EXTRACT_DIR" \
+            -type d \
+            -name prefix \
+            -print -quit)
+
+          if [ -z "$PREFIX" ]; then
+            if [ -d "$EXTRACT_DIR/lib" ]; then
+              PREFIX="$EXTRACT_DIR"
+            else
+              echo "ERROR: Python prefix directory missing"
+              find "$EXTRACT_DIR" -maxdepth 3 -type d
+              exit 1
+            fi
+          fi
+
+          if [ ! -f "$PREFIX/lib/python3.15/os.py" ]; then
+            echo "ERROR: Python standard library missing"
             exit 1
           fi
 
-          # Copy Python runtime assets
-          ASSET_DIR="$PROJECT_DIR/app/src/main/assets/python-runtime"
-          mkdir -p "$ASSET_DIR"
-          cp -a "$PREFIX/." "$ASSET_DIR/"
+          ASSET_DIR="$PROJECT_DIR/app/src/main/assets"
 
-          # Copy native shared libraries
+          mkdir -p "$ASSET_DIR"
+
+          # Create ZIP with the correct root directory layout.
+          python3 - "$PREFIX" "$ASSET_DIR/python-runtime.zip" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          root = sys.argv[1]
+          archive = sys.argv[2]
+
+          with zipfile.ZipFile(
+              archive,
+              "w",
+              compression=zipfile.ZIP_DEFLATED
+          ) as z:
+
+              for base, dirs, files in os.walk(root):
+                  relbase = os.path.relpath(base, root)
+
+                  if relbase != ".":
+                      z.write(
+                          base,
+                          relbase.rstrip("/") + "/"
+                      )
+
+                  for name in files:
+                      full = os.path.join(base, name)
+                      rel = os.path.relpath(full, root)
+                      z.write(full, rel)
+
+          print("Created:", archive)
+          PY
+
+          test -s "$ASSET_DIR/python-runtime.zip"
+
+          echo "Python runtime ZIP created successfully."
+
+      # 8. Install Python native libraries
+      - name: Install Python Native Libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PREFIX=$(find "$RUNNER_TEMP/python-runtime" \
+            -type d \
+            -name prefix \
+            -print -quit)
+
           JNI_DIR="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
+
           mkdir -p "$JNI_DIR"
 
-          find "$PREFIX/lib" -maxdepth 1 \
-            -type f -name '*.so*' \
+          find "$PREFIX/lib" \
+            -maxdepth 1 \
+            -type f \
+            -name '*.so*' \
             -exec cp -L -t "$JNI_DIR" {} +
 
-          if [ ! -f "$JNI_DIR/libpython3.15.so" ]; then
+          if [ ! -s "$JNI_DIR/libpython3.15.so" ]; then
             echo "ERROR: libpython3.15.so missing"
             ls -la "$PREFIX/lib"
             exit 1
           fi
 
-          # Locate Python.h in the extracted archive
-          HEADER_SOURCE="$PREFIX/include/python3.15"
+          echo "Native Python libraries installed."
+          ls -lh "$JNI_DIR"
 
-          if [ ! -f "$HEADER_SOURCE/Python.h" ]; then
-            HEADER_SOURCE=$(find "$PREFIX/include" \
-              -type f -name Python.h -printf '%h\n' \
-              -quit)
-          fi
+      # 9. Install Python C headers
+      - name: Install Python C Headers
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          if [ -z "$HEADER_SOURCE" ] || [ ! -f "$HEADER_SOURCE/Python.h" ]; then
-            echo "ERROR: Python.h not found in archive"
+          PREFIX=$(find "$RUNNER_TEMP/python-runtime" \
+            -type d \
+            -name prefix \
+            -print -quit)
+
+          HEADER=$(find "$PREFIX/include" \
+            -type f \
+            -name Python.h \
+            -print -quit)
+
+          if [ -z "$HEADER" ]; then
+            echo "ERROR: Python.h missing from archive"
             find "$PREFIX/include" -maxdepth 4 -type f | head -100
             exit 1
           fi
 
-          # Install headers at the path expected by CMake
+          HEADER_SOURCE=$(dirname "$HEADER")
+
           HEADER_DEST="$PROJECT_DIR/app/src/main/cpp/python/include/python3.15"
+
           mkdir -p "$HEADER_DEST"
+
           cp -a "$HEADER_SOURCE/." "$HEADER_DEST/"
 
-          if [ ! -f "$HEADER_DEST/Python.h" ]; then
-            echo "ERROR: Python.h copy failed"
+          if [ ! -s "$HEADER_DEST/Python.h" ]; then
+            echo "ERROR: Python.h installation failed"
             exit 1
           fi
 
-          echo "Python runtime and headers installed."
-          ls -lh "$JNI_DIR/libpython3.15.so"
+          echo "Python headers installed:"
           ls -lh "$HEADER_DEST/Python.h"
 
-      - name: Fix Java and Kotlin JVM Targets
+      # 10. Verify project files
+      - name: Verify Project Files
         shell: bash
         run: |
-          FILE="$PROJECT_DIR/app/build.gradle.kts"
+          set -euo pipefail
 
-          if [ ! -f "$FILE" ]; then
-            echo "ERROR: app/build.gradle.kts missing"
-            exit 1
-          fi
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
 
-          python3 - "$FILE" <<'PY'
-          import re
-          import sys
+          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
 
-          path = sys.argv[1]
+          test -f "$PROJECT_DIR/app/src/main/cpp/CMakeLists.txt"
 
-          with open(path, encoding="utf-8") as f:
-              content = f.read()
+          test -f "$PROJECT_DIR/app/src/main/cpp/python_bridge.cpp"
 
-          match = re.search(r'\bandroid\s*\{', content)
-          if not match:
-              raise SystemExit("android block not found")
+          test -f "$PROJECT_DIR/app/src/main/java/com/example/pythonide/MainActivity.kt"
 
-          start = content.find("{", match.start())
-          depth = 0
-          end = None
+          test -s "$PROJECT_DIR/app/src/main/assets/python-runtime.zip"
 
-          for i in range(start, len(content)):
-              if content[i] == "{":
-                  depth += 1
-              elif content[i] == "}":
-                  depth -= 1
-                  if depth == 0:
-                      end = i
-                      break
+          test -s "$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a/libpython3.15.so"
 
-          if end is None:
-              raise SystemExit("Incomplete android block")
+          test -s "$PROJECT_DIR/app/src/main/cpp/python/include/python3.15/Python.h"
 
-          block = content[start:end + 1]
-          before = content[:start]
-          after = content[end + 1:]
+          grep -q 'jvmTarget = "17"' \
+            "$PROJECT_DIR/app/build.gradle.kts"
 
-          # Remove misplaced Kotlin options outside android block
-          after = re.sub(
-              r'(?m)^\s*kotlinOptions\s*\{\s*jvmTarget\s*=\s*["\']17["\']\s*\}\s*',
-              '',
-              after
-          )
+          grep -q 'targetCompatibility = JavaVersion.VERSION_17' \
+            "$PROJECT_DIR/app/build.gradle.kts"
 
-          # Java 17
-          if re.search(r'\bcompileOptions\s*\{', block):
-              block = re.sub(
-                  r'compileOptions\s*\{.*?\}',
-                  '''compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }''',
-                  block, count=1, flags=re.S
-              )
-          else:
-              block = block[:-1] + '''
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-          }'''
+          echo "All required project files verified."
 
-          # Kotlin 17
-          if re.search(r'\bkotlinOptions\s*\{', block):
-              block = re.sub(
-                  r'kotlinOptions\s*\{.*?\}',
-                  '''kotlinOptions {
-                  jvmTarget = "17"
-              }''',
-                  block, count=1, flags=re.S
-              )
-          else:
-              block = block[:-1] + '''
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
-          }'''
-
-          content = before + block + after
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
-
-          print("Java and Kotlin JVM targets set to 17.")
-          PY
-
-      - name: Verify Native Files
-        shell: bash
-        run: |
-          JNI_DIR="$PROJECT_DIR/app/src/main/jniLibs/arm64-v8a"
-          HEADER="$PROJECT_DIR/app/src/main/cpp/python/include/python3.15/Python.h"
-
-          test -f "$JNI_DIR/libpython3.15.so" || {
-            echo "Missing libpython3.15.so"
-            exit 1
-          }
-
-          test -f "$HEADER" || {
-            echo "Missing Python.h"
-            exit 1
-          }
-
-          echo "Native Python files verified."
-
+      # 11. Build Android APK
       - name: Build Debug APK
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           gradle assembleDebug --no-daemon
 
+      # 12. Upload APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Python-3.15.3-Android-APK
+          name: Python-3.15.3-Android-IDE-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
